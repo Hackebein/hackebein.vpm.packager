@@ -1,7 +1,7 @@
 {
   "name": "hackebein.vpm.packager",
   "displayName": "Hackebein's VPM Packager",
-  "version": "0.1.1",
+  "version": "0.1.3",
   "unity": "2022.3",
   "description": "Editor tools to edit VRChat VPM package.json files and export VPM zips.",
   "author": {
