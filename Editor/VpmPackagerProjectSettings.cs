@@ -14,6 +14,14 @@ namespace hackebein.vpm.packager.editor
         internal const int MaxVpmmUploadChunkSizeMb = 1024;
 
         [Serializable]
+        internal sealed class ExportSelection
+        {
+            public string packageJsonAssetPath = "";
+            public List<string> deselectedAssetPaths = new List<string>();
+            public List<string> selectedAssetPaths = new List<string>();
+        }
+
+        [Serializable]
         internal sealed class Data
         {
             public bool vpmmUploadEnabled = false;
@@ -27,6 +35,9 @@ namespace hackebein.vpm.packager.editor
 
             // Chunk payload size in MB for upload requests.
             public int vpmmUploadChunkSizeMb = DefaultVpmmUploadChunkSizeMb;
+
+            // Per-package zip export selection overrides (deviations from default only).
+            public List<ExportSelection> exportSelections = new List<ExportSelection>();
         }
 
         private const string SettingsRelativePath = "ProjectSettings/VpmPackagerSettings.json";
@@ -62,6 +73,11 @@ namespace hackebein.vpm.packager.editor
 
         internal static void Save(Data data)
         {
+            Save(data, refreshAssets: true);
+        }
+
+        internal static void Save(Data data, bool refreshAssets)
+        {
             if (data == null) data = CreateDefault();
             Normalize(data);
 
@@ -75,8 +91,53 @@ namespace hackebein.vpm.packager.editor
             _cache = Clone(data);
             _cacheWriteTimeUtc = File.GetLastWriteTimeUtc(fullPath);
 
-            // Not an asset, but refresh is harmless and ensures file watchers see it.
-            AssetDatabase.Refresh();
+            if (refreshAssets)
+                AssetDatabase.Refresh();
+        }
+
+        internal static ExportSelection GetExportSelection(Data data, string packageJsonAssetPath)
+        {
+            if (data == null || string.IsNullOrWhiteSpace(packageJsonAssetPath))
+                return null;
+
+            packageJsonAssetPath = VpmDependencyCollector.NormalizeAssetPath(packageJsonAssetPath);
+            if (data.exportSelections == null)
+                return null;
+
+            foreach (var record in data.exportSelections)
+            {
+                if (record == null) continue;
+                var key = VpmDependencyCollector.NormalizeAssetPath(record.packageJsonAssetPath);
+                if (string.Equals(key, packageJsonAssetPath, StringComparison.Ordinal))
+                    return record;
+            }
+
+            return null;
+        }
+
+        internal static void SetExportSelection(Data data, ExportSelection record)
+        {
+            if (data == null || record == null) return;
+
+            record.packageJsonAssetPath = VpmDependencyCollector.NormalizeAssetPath(record.packageJsonAssetPath);
+            if (string.IsNullOrWhiteSpace(record.packageJsonAssetPath)) return;
+
+            if (data.exportSelections == null)
+                data.exportSelections = new List<ExportSelection>();
+
+            for (var i = 0; i < data.exportSelections.Count; i++)
+            {
+                var existing = data.exportSelections[i];
+                if (existing == null) continue;
+                var key = VpmDependencyCollector.NormalizeAssetPath(existing.packageJsonAssetPath);
+                if (string.Equals(key, record.packageJsonAssetPath, StringComparison.Ordinal))
+                {
+                    data.exportSelections[i] = record;
+                    return;
+                }
+            }
+
+            data.exportSelections.Add(record);
         }
 
         internal static void AddKeyToHistory(Data data, string apiKey)
@@ -135,6 +196,36 @@ namespace hackebein.vpm.packager.editor
                 .Where(k => !string.IsNullOrWhiteSpace(k))
                 .Select(k => k.Trim())
                 .Distinct()
+                .ToList();
+
+            if (data.exportSelections == null)
+                data.exportSelections = new List<ExportSelection>();
+
+            foreach (var record in data.exportSelections)
+            {
+                if (record == null) continue;
+
+                record.packageJsonAssetPath = VpmDependencyCollector.NormalizeAssetPath(record.packageJsonAssetPath);
+
+                if (record.deselectedAssetPaths == null)
+                    record.deselectedAssetPaths = new List<string>();
+                record.deselectedAssetPaths = record.deselectedAssetPaths
+                    .Where(p => !string.IsNullOrWhiteSpace(p))
+                    .Select(p => VpmDependencyCollector.NormalizeAssetPath(p))
+                    .Distinct(StringComparer.Ordinal)
+                    .ToList();
+
+                if (record.selectedAssetPaths == null)
+                    record.selectedAssetPaths = new List<string>();
+                record.selectedAssetPaths = record.selectedAssetPaths
+                    .Where(p => !string.IsNullOrWhiteSpace(p))
+                    .Select(p => VpmDependencyCollector.NormalizeAssetPath(p))
+                    .Distinct(StringComparer.Ordinal)
+                    .ToList();
+            }
+
+            data.exportSelections = data.exportSelections
+                .Where(r => r != null && !string.IsNullOrWhiteSpace(r.packageJsonAssetPath))
                 .ToList();
         }
 

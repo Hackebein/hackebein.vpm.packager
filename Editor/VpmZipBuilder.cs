@@ -102,6 +102,58 @@ namespace hackebein.vpm.packager.editor
                 var metaEntryName = ToZipEntryName(packageRootAssetPath, metaAssetPath);
                 AddFile(zip, entryNames, metaFullPath, metaEntryName, result);
             }
+
+            AddAncestorFolderMetas(zip, entryNames, packageRootAssetPath, assetPath, result);
+        }
+
+        private static void AddAncestorFolderMetas(
+            ZipArchive zip,
+            HashSet<string> entryNames,
+            string packageRootAssetPath,
+            string assetPath,
+            BuildResult result
+        )
+        {
+            foreach (var folderAssetPath in GetAncestorFolderAssetPaths(packageRootAssetPath, assetPath))
+            {
+                var metaAssetPath = folderAssetPath + ".meta";
+                var metaFullPath = SafeFullPath(metaAssetPath);
+                if (string.IsNullOrWhiteSpace(metaFullPath) || !File.Exists(metaFullPath)) continue;
+
+                var metaEntryName = ToZipEntryName(packageRootAssetPath, metaAssetPath);
+                AddFile(zip, entryNames, metaFullPath, metaEntryName, result);
+            }
+        }
+
+        private static IEnumerable<string> GetAncestorFolderAssetPaths(string packageRootAssetPath, string assetPath)
+        {
+            assetPath = VpmDependencyCollector.NormalizeAssetPath(assetPath);
+            packageRootAssetPath = VpmDependencyCollector.NormalizeAssetPath(packageRootAssetPath).TrimEnd('/');
+
+            var underRoot = IsUnderRoot(packageRootAssetPath, assetPath);
+            var parent = GetParentFolderAssetPath(assetPath);
+
+            while (!string.IsNullOrWhiteSpace(parent))
+            {
+                if (underRoot)
+                {
+                    if (parent.Equals(packageRootAssetPath, StringComparison.Ordinal))
+                        yield break;
+                    if (!IsUnderRoot(packageRootAssetPath, parent))
+                        yield break;
+                }
+
+                yield return parent;
+                parent = GetParentFolderAssetPath(parent);
+            }
+        }
+
+        private static string GetParentFolderAssetPath(string assetPath)
+        {
+            assetPath = VpmDependencyCollector.NormalizeAssetPath(assetPath).TrimEnd('/');
+            var i = assetPath.LastIndexOf('/');
+            if (i <= 0) return null;
+            return assetPath.Substring(0, i);
         }
 
         private static void AddFile(

@@ -8,7 +8,7 @@ using UnityEngine;
 
 namespace hackebein.vpm.packager.editor
 {
-    internal sealed class VpmZipExportWindow : EditorWindow
+    internal sealed class VpmZipExportWindow : EditorWindow, ISerializationCallbackReceiver
     {
         private enum FileTypeFilter
         {
@@ -28,26 +28,27 @@ namespace hackebein.vpm.packager.editor
             public bool isExternal;
         }
 
-        private string _packageJsonAssetPath;
-        private string _packageRootAssetPath;
-        private string _outputZipPath;
+        [SerializeField] private string _packageJsonAssetPath;
+        [SerializeField] private string _packageRootAssetPath;
+        [SerializeField] private string _outputZipPath;
 
-        private bool _includeDependencies = true;
+        [SerializeField] private bool _includeDependencies = true;
 
-        private List<string> _seedAssetPaths = new List<string>();
+        [SerializeField] private List<string> _seedAssetPaths = new List<string>();
         private List<Entry> _entries = new List<Entry>();
         private Dictionary<string, bool> _selected = new Dictionary<string, bool>(StringComparer.Ordinal);
+        [SerializeField] private List<string> _selectedKeysSerialized = new List<string>();
+        [SerializeField] private List<string> _deselectedKeysSerialized = new List<string>();
         private Dictionary<string, HashSet<string>> _dependencyClosureCache = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
 
         private Vector2 _scroll;
 
-        private TreeViewState _treeState;
+        [SerializeField] private TreeViewState _treeState;
         private VpmExportTreeView _treeView;
-        private FileTypeFilter _filter = FileTypeFilter.All;
+        [SerializeField] private FileTypeFilter _filter = FileTypeFilter.All;
         private static GUIContent[] _filterContents;
-        private bool _treeDidInitialExpand;
+        [SerializeField] private bool _treeDidInitialExpand;
         private HashSet<string> _vpmDepPackagesDirect = new HashSet<string>(StringComparer.Ordinal);
-        private HashSet<string> _vpmDepPackagesClosure = new HashSet<string>(StringComparer.Ordinal);
 
         internal static void Open(string packageJsonAssetPath, IEnumerable<string> seedAssetPaths)
         {
@@ -61,18 +62,66 @@ namespace hackebein.vpm.packager.editor
             wnd.minSize = new Vector2(560, 520);
             wnd._packageJsonAssetPath = VpmDependencyCollector.NormalizeAssetPath(packageJsonAssetPath);
             wnd._packageRootAssetPath = GetParentFolderAssetPath(wnd._packageJsonAssetPath);
+            wnd._treeDidInitialExpand = false;
             wnd._seedAssetPaths = VpmDependencyCollector.NormalizeAssetPaths(seedAssetPaths ?? Array.Empty<string>())
                 .Where(p => !string.IsNullOrWhiteSpace(p))
                 .ToList();
 
             wnd._outputZipPath = wnd.SuggestDefaultZipPath();
             wnd.RebuildEntries();
+            wnd.ApplySavedSelectionOverrides();
             wnd.Show();
+        }
+
+        public void OnBeforeSerialize()
+        {
+            _selectedKeysSerialized = _selected
+                .Where(kv => kv.Value)
+                .Select(kv => kv.Key)
+                .OrderBy(k => k, StringComparer.Ordinal)
+                .ToList();
+
+            _deselectedKeysSerialized = _selected
+                .Where(kv => !kv.Value)
+                .Select(kv => kv.Key)
+                .OrderBy(k => k, StringComparer.Ordinal)
+                .ToList();
+        }
+
+        public void OnAfterDeserialize()
+        {
+            _selected = new Dictionary<string, bool>(StringComparer.Ordinal);
+            if (_selectedKeysSerialized != null)
+            {
+                foreach (var key in _selectedKeysSerialized)
+                {
+                    if (string.IsNullOrWhiteSpace(key)) continue;
+                    _selected[key] = true;
+                }
+            }
+
+            if (_deselectedKeysSerialized != null)
+            {
+                foreach (var key in _deselectedKeysSerialized)
+                {
+                    if (string.IsNullOrWhiteSpace(key)) continue;
+                    _selected[key] = false;
+                }
+            }
         }
 
         private void OnEnable()
         {
             if (_treeState == null) _treeState = new TreeViewState();
+
+            if (!string.IsNullOrWhiteSpace(_packageJsonAssetPath) && (_entries == null || _entries.Count == 0))
+                RebuildEntries();
+        }
+
+        private void OnDisable()
+        {
+            if (!string.IsNullOrWhiteSpace(_packageJsonAssetPath))
+                SaveSelectionOverrides();
         }
 
         private void OnGUI()
@@ -229,11 +278,10 @@ namespace hackebein.vpm.packager.editor
 
             _treeView.SetData(_entries.Select(e => e.assetPath).ToList(), _packageJsonAssetPath);
 
-            // Start fully expanded on first open, but allow users to fold afterwards.
+            // Expand only mixed (partially selected) branches on first open; user expand/collapse persists afterwards.
             if (!_treeDidInitialExpand)
             {
-                _treeView.ExpandAll();
-                _treeView.CollapseVpmDependencyPackages(_vpmDepPackagesClosure);
+                _treeView.ApplyInitialExpandCollapse();
                 _treeDidInitialExpand = true;
             }
         }
@@ -256,6 +304,8 @@ namespace hackebein.vpm.packager.editor
                     includedAssetPaths: includedAssets,
                     outputZipPath: _outputZipPath
                 );
+
+                SaveSelectionOverrides();
 
                 var settings = VpmPackagerProjectSettings.Load();
                 if (settings.vpmmUploadEnabled)
@@ -336,7 +386,6 @@ namespace hackebein.vpm.packager.editor
             // Auto-uncheck anything that belongs to packages listed in vpmDependencies.
             // (We still include them in the list so users can override manually.)
             _vpmDepPackagesDirect = GetVpmDependencyPackageNames(_packageJsonAssetPath);
-            _vpmDepPackagesClosure = ExpandTransitiveUnityPackageDeps(_vpmDepPackagesDirect);
 
             // Preserve prior selections.
             foreach (var ap in collected)
@@ -364,6 +413,68 @@ namespace hackebein.vpm.packager.editor
 
             if (_treeView != null)
                 _treeView.SetData(_entries.Select(e => e.assetPath).ToList(), _packageJsonAssetPath);
+        }
+
+        private void ApplySavedSelectionOverrides()
+        {
+            if (string.IsNullOrWhiteSpace(_packageJsonAssetPath)) return;
+
+            var settings = VpmPackagerProjectSettings.Load();
+            var saved = VpmPackagerProjectSettings.GetExportSelection(settings, _packageJsonAssetPath);
+            if (saved == null) return;
+
+            var deselected = new HashSet<string>(saved.deselectedAssetPaths ?? new List<string>(), StringComparer.Ordinal);
+            var selected = new HashSet<string>(saved.selectedAssetPaths ?? new List<string>(), StringComparer.Ordinal);
+
+            foreach (var ap in _selected.Keys.ToList())
+            {
+                if (string.Equals(ap, _packageJsonAssetPath, StringComparison.Ordinal))
+                {
+                    _selected[ap] = true;
+                    continue;
+                }
+
+                if (deselected.Contains(ap))
+                    _selected[ap] = false;
+                else if (selected.Contains(ap))
+                    _selected[ap] = true;
+                else
+                    _selected[ap] = ShouldDefaultSelect(ap, _vpmDepPackagesDirect);
+            }
+
+            _selected[_packageJsonAssetPath] = true;
+
+            if (_treeView != null)
+                _treeView.Reload();
+        }
+
+        private void SaveSelectionOverrides()
+        {
+            if (string.IsNullOrWhiteSpace(_packageJsonAssetPath)) return;
+
+            var deselected = new List<string>();
+            var selected = new List<string>();
+
+            foreach (var kv in _selected)
+            {
+                if (string.Equals(kv.Key, _packageJsonAssetPath, StringComparison.Ordinal))
+                    continue;
+
+                var defaultSel = ShouldDefaultSelect(kv.Key, _vpmDepPackagesDirect);
+                if (kv.Value && !defaultSel)
+                    selected.Add(kv.Key);
+                else if (!kv.Value && defaultSel)
+                    deselected.Add(kv.Key);
+            }
+
+            var settings = VpmPackagerProjectSettings.Load();
+            VpmPackagerProjectSettings.SetExportSelection(settings, new VpmPackagerProjectSettings.ExportSelection
+            {
+                packageJsonAssetPath = _packageJsonAssetPath,
+                deselectedAssetPaths = deselected,
+                selectedAssetPaths = selected,
+            });
+            VpmPackagerProjectSettings.Save(settings, refreshAssets: false);
         }
 
         private bool GetSelected(string assetPath)
@@ -571,53 +682,6 @@ namespace hackebein.vpm.packager.editor
             return set;
         }
 
-        private static HashSet<string> ExpandTransitiveUnityPackageDeps(HashSet<string> direct)
-        {
-            var result = new HashSet<string>(direct ?? new HashSet<string>(StringComparer.Ordinal), StringComparer.Ordinal);
-            if (direct == null || direct.Count == 0) return result;
-
-            try
-            {
-                var all = UnityEditor.PackageManager.PackageInfo.GetAllRegisteredPackages();
-                var byName = new Dictionary<string, UnityEditor.PackageManager.PackageInfo>(StringComparer.Ordinal);
-                foreach (var p in all)
-                {
-                    if (p == null || string.IsNullOrWhiteSpace(p.name)) continue;
-                    byName[p.name] = p;
-                }
-
-                var q = new Queue<string>(direct);
-                while (q.Count > 0)
-                {
-                    var name = q.Dequeue();
-                    if (!byName.TryGetValue(name, out var info) || info == null) continue;
-
-                    var depsProp = info.GetType().GetProperty("dependencies");
-                    var depsObj = depsProp != null ? depsProp.GetValue(info) : null;
-                    if (depsObj is Array depsArr)
-                    {
-                        foreach (var dep in depsArr)
-                        {
-                            if (dep == null) continue;
-                            var nProp = dep.GetType().GetProperty("name");
-                            var depName = nProp != null ? nProp.GetValue(dep) as string : null;
-                            depName = (depName ?? "").Trim();
-                            if (depName.Length == 0) continue;
-                            if (result.Add(depName))
-                                q.Enqueue(depName);
-                        }
-                    }
-                }
-            }
-            catch
-            {
-                // best-effort; if PackageManager API changes, we just collapse direct deps
-                return new HashSet<string>(direct, StringComparer.Ordinal);
-            }
-
-            return result;
-        }
-
         private string SuggestDefaultZipPath()
         {
             var fileName = "package.zip";
@@ -718,17 +782,40 @@ namespace hackebein.vpm.packager.editor
                 Reload();
             }
 
-            public void CollapseVpmDependencyPackages(HashSet<string> packageNames)
+            public void ApplyInitialExpandCollapse()
             {
-                if (packageNames == null || packageNames.Count == 0) return;
+                if (rootItem == null) return;
 
-                // Collapse Packages/<name> roots for packages listed in vpmDependencies.
-                foreach (var pkg in packageNames)
-                {
-                    if (string.IsNullOrWhiteSpace(pkg)) continue;
-                    var key = "Packages/" + pkg.Trim();
-                    SetExpanded(MakeStableId(key), false);
-                }
+                CollapseAllFolders(rootItem as Item);
+                ExpandMixedBranches(rootItem as Item);
+            }
+
+            private void CollapseAllFolders(Item item)
+            {
+                if (item == null) return;
+
+                if (item.isFolder && item.id != 0)
+                    SetExpanded(item.id, false);
+
+                if (item.children == null) return;
+                foreach (var c in item.children)
+                    CollapseAllFolders(c as Item);
+            }
+
+            private void ExpandMixedBranches(Item item)
+            {
+                if (item == null || !item.isFolder) return;
+
+                var (_, _, mixed) = GetAggregateState(item);
+                if (!mixed)
+                    return;
+
+                if (item.id != 0)
+                    SetExpanded(item.id, true);
+
+                if (item.children == null) return;
+                foreach (var c in item.children)
+                    ExpandMixedBranches(c as Item);
             }
 
             protected override TreeViewItem BuildRoot()
