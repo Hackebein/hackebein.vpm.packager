@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Text;
 using UnityEditor;
+using UnityEngine;
 
 namespace hackebein.vpm.packager.editor
 {
@@ -54,13 +55,28 @@ namespace hackebein.vpm.packager.editor
 
             try
             {
+                assetPath = (assetPath ?? "").Replace('\\', '/');
                 var fullPath = ToFullPath(assetPath);
                 var json = Json.Serialize(root, pretty: true);
                 if (!json.EndsWith("\n"))
                     json += "\n";
                 File.WriteAllText(fullPath, json, Utf8NoBom);
+                File.SetLastWriteTimeUtc(fullPath, DateTime.UtcNow);
 
-                AssetDatabase.ImportAsset(assetPath, ImportAssetOptions.ForceUpdate);
+                if (IsEmbeddedPackageManifest(assetPath))
+                {
+                    var refreshPath = assetPath;
+                    EditorApplication.delayCall += () =>
+                    {
+                        if (!string.IsNullOrEmpty(refreshPath))
+                            AssetDatabase.Refresh();
+                    };
+                }
+                else
+                {
+                    AssetDatabase.ImportAsset(assetPath, ImportAssetOptions.ForceUpdate);
+                }
+
                 return true;
             }
             catch (Exception ex)
@@ -68,6 +84,24 @@ namespace hackebein.vpm.packager.editor
                 error = ex.Message;
                 return false;
             }
+        }
+
+        internal static bool IsEmbeddedPackageManifest(string assetPath)
+        {
+            if (string.IsNullOrWhiteSpace(assetPath)) return false;
+            assetPath = assetPath.Replace('\\', '/');
+            if (!assetPath.StartsWith("Packages/", StringComparison.OrdinalIgnoreCase)) return false;
+            return assetPath.EndsWith("/package.json", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static string GetEmbeddedPackageFolderName(string assetPath)
+        {
+            if (!IsEmbeddedPackageManifest(assetPath)) return "";
+            assetPath = assetPath.Replace('\\', '/').TrimEnd('/');
+            // Packages/{folder}/package.json
+            var parts = assetPath.Split('/');
+            if (parts.Length != 3) return "";
+            return parts[1] ?? "";
         }
 
         internal static bool TryReadJsonObjectAtPath(string path, out Dictionary<string, object> root, out string error)
@@ -115,13 +149,20 @@ namespace hackebein.vpm.packager.editor
             }
         }
 
-        private static string ToFullPath(string assetPath)
+        internal static string ToFullPath(string assetPath)
         {
             if (string.IsNullOrWhiteSpace(assetPath))
                 throw new ArgumentException("assetPath is empty.");
 
-            // Unity's current working directory is typically the project root, so this works for both Assets/* and Packages/*.
-            return Path.GetFullPath(assetPath);
+            assetPath = assetPath.Replace('\\', '/').TrimStart('/');
+            var projectRoot = Directory.GetParent(Application.dataPath)?.FullName;
+            if (string.IsNullOrEmpty(projectRoot))
+                projectRoot = Directory.GetCurrentDirectory();
+
+            var combined = projectRoot;
+            foreach (var part in assetPath.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries))
+                combined = Path.Combine(combined, part);
+            return combined;
         }
 
         /// <summary>

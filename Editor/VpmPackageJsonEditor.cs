@@ -3,12 +3,73 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using UnityEditor;
+using UnityEditor.AssetImporters;
+using UnityEditorInternal;
 using UnityEngine;
 
 namespace hackebein.vpm.packager.editor
 {
+    [CustomEditor(typeof(PackageManifestImporter))]
+    internal sealed class VpmPackageManifestImporterEditor : AssetImporterEditor
+    {
+        private readonly VpmPackageJsonInspector _inspector = new VpmPackageJsonInspector();
+
+        public override void OnEnable()
+        {
+            base.OnEnable();
+            _inspector.OnEnable(ResolveAssetPath());
+        }
+
+        public override void OnDisable()
+        {
+            _inspector.OnDisable();
+            base.OnDisable();
+        }
+
+        public override void OnInspectorGUI()
+        {
+            _inspector.OnInspectorGUI(ResolveAssetPath());
+        }
+
+        private string ResolveAssetPath()
+        {
+            var path = AssetDatabase.GetAssetPath(target);
+            if (string.IsNullOrEmpty(path) && target is AssetImporter importer)
+                path = importer.assetPath;
+            return path;
+        }
+    }
+
     [CustomEditor(typeof(TextAsset))]
-    internal sealed class VpmPackageJsonEditor : Editor
+    internal sealed class VpmPackageJsonTextAssetEditor : Editor
+    {
+        private readonly VpmPackageJsonInspector _inspector = new VpmPackageJsonInspector();
+
+        private void OnEnable()
+        {
+            _inspector.OnEnable(AssetDatabase.GetAssetPath(target));
+        }
+
+        private void OnDisable()
+        {
+            _inspector.OnDisable();
+        }
+
+        public override void OnInspectorGUI()
+        {
+            var path = AssetDatabase.GetAssetPath(target);
+            if (!string.Equals(Path.GetFileName(path), "package.json", StringComparison.OrdinalIgnoreCase))
+            {
+                DrawDefaultInspector();
+                return;
+            }
+
+            _inspector.OnInspectorGUI(path);
+        }
+    }
+
+    /// <summary>Shared VPM package.json inspector UI (file-backed, not SerializedObject).</summary>
+    internal sealed class VpmPackageJsonInspector
     {
         [Serializable]
         private sealed class StringPair
@@ -48,8 +109,9 @@ namespace hackebein.vpm.packager.editor
         private bool _versionInfoDirty = true;
         private bool _versionExistsCache;
 
-        private void OnEnable()
+        public void OnEnable(string assetPath)
         {
+            _assetPath = assetPath;
             Reload();
             _vpmmSettings = VpmPackagerProjectSettings.Load();
             ForceRefreshIndexCache();
@@ -61,8 +123,19 @@ namespace hackebein.vpm.packager.editor
             }
         }
 
-        public override void OnInspectorGUI()
+        public void OnDisable()
         {
+        }
+
+        public void OnInspectorGUI(string assetPath)
+        {
+            if (!string.IsNullOrWhiteSpace(assetPath) &&
+                !string.Equals(_assetPath, assetPath, StringComparison.Ordinal))
+            {
+                _assetPath = assetPath;
+                Reload();
+            }
+
             var prevGuiEnabled = GUI.enabled;
             // Unity can disable GUI for some text assets/package manifests; we still want editable controls.
             GUI.enabled = true;
@@ -70,12 +143,10 @@ namespace hackebein.vpm.packager.editor
             {
                 PollIndexCacheThrottled();
 
-                _assetPath = AssetDatabase.GetAssetPath(target);
                 _isPackageJson = string.Equals(Path.GetFileName(_assetPath), "package.json", StringComparison.OrdinalIgnoreCase);
-
                 if (!_isPackageJson)
                 {
-                    DrawDefaultInspector();
+                    EditorGUILayout.HelpBox("Not a package.json asset.", MessageType.Info);
                     return;
                 }
 
@@ -141,16 +212,20 @@ namespace hackebein.vpm.packager.editor
 
                 EditorGUILayout.Space(8);
 
+                var folderMismatch = HasEmbeddedFolderNameMismatch();
+                if (folderMismatch)
+                    EditorGUILayout.HelpBox("Fix `name` to match the folder (or rename the folder) before Apply.", MessageType.Error);
+
                 using (new EditorGUILayout.HorizontalScope())
                 {
-                    using (new EditorGUI.DisabledScope(!_dirty || !canWrite))
+                    using (new EditorGUI.DisabledScope(!_dirty || !canWrite || folderMismatch))
                     {
                         if (GUILayout.Button("Apply", GUILayout.Height(28)))
                             Apply();
                     }
 
                     if (GUILayout.Button("Open File", GUILayout.Height(28)))
-                        EditorUtility.RevealInFinder(Path.GetFullPath(_assetPath));
+                        EditorUtility.RevealInFinder(VpmJsonIO.ToFullPath(_assetPath));
 
                     if (GUILayout.Button("Export…", GUILayout.Height(28)))
                         ExportZip();
@@ -316,6 +391,14 @@ namespace hackebein.vpm.packager.editor
         private void DrawValidation()
         {
             var issues = _model.ValidateForVpm().ToList();
+            var folderMismatch = GetEmbeddedFolderNameMismatchMessage();
+            if (!string.IsNullOrEmpty(folderMismatch))
+            {
+                issues.Insert(0, new VpmPackageManifestModel.ValidationIssue(
+                    VpmPackageManifestModel.ValidationIssue.Severity.Error,
+                    folderMismatch));
+            }
+
             if (issues.Count == 0) return;
 
             foreach (var issue in issues)
@@ -336,6 +419,28 @@ namespace hackebein.vpm.packager.editor
 
                 EditorGUILayout.HelpBox(issue.message, type);
             }
+        }
+
+        private string GetEmbeddedFolderNameMismatchMessage()
+        {
+            var folder = VpmJsonIO.GetEmbeddedPackageFolderName(_assetPath);
+            if (string.IsNullOrEmpty(folder) || _model == null) return null;
+
+            var packageName = (_model.name ?? "").Trim();
+            if (string.IsNullOrEmpty(packageName)) return null;
+
+            if (string.Equals(folder, packageName, StringComparison.Ordinal))
+                return null;
+
+            return
+                "`name` must match the Packages folder name for embedded packages. " +
+                $"Folder is \"{folder}\" but name is \"{packageName}\". " +
+                "A mismatch makes Unity import package.json from a virtual path that does not exist on disk (Import Error Code 4 / mtime 0001-01-01).";
+        }
+
+        private bool HasEmbeddedFolderNameMismatch()
+        {
+            return !string.IsNullOrEmpty(GetEmbeddedFolderNameMismatchMessage());
         }
 
         private static void DrawStringMap(string title, List<StringPair> list, string help)
@@ -422,7 +527,6 @@ namespace hackebein.vpm.packager.editor
             _model = null;
             _rawJson = null;
 
-            _assetPath = AssetDatabase.GetAssetPath(target);
             if (string.IsNullOrWhiteSpace(_assetPath))
             {
                 _loadError = "Could not resolve asset path.";
@@ -444,6 +548,12 @@ namespace hackebein.vpm.packager.editor
 
         private void Apply()
         {
+            if (HasEmbeddedFolderNameMismatch())
+            {
+                _loadError = GetEmbeddedFolderNameMismatchMessage();
+                return;
+            }
+
             _model.vpmDependencies = FromList(_vpmDeps);
             _model.legacyFolders = FromList(_legacyFolders);
             _model.legacyFiles = FromList(_legacyFiles);
@@ -541,8 +651,7 @@ namespace hackebein.vpm.packager.editor
         {
             try
             {
-                var fullPath = Path.GetFullPath(assetPath);
-                return File.ReadAllText(fullPath);
+                return File.ReadAllText(VpmJsonIO.ToFullPath(assetPath));
             }
             catch (Exception ex)
             {
@@ -686,7 +795,7 @@ namespace hackebein.vpm.packager.editor
 
             try
             {
-                var fullPath = Path.GetFullPath(assetPath);
+                var fullPath = VpmJsonIO.ToFullPath(assetPath);
                 if (!File.Exists(fullPath))
                 {
                     reason = "File does not exist on disk.";
