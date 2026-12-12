@@ -1,0 +1,19 @@
+name: Publish stable VPM release
+description: Import an exact GitHub release ZIP and verify both Hackebein listings.
+inputs:
+  tag:
+    description: Published GitHub release tag
+    required: true
+  validate-only:
+    description: Check an existing release without writing to VPMM
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Verify and publish the exact ZIP
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        VPM_RELEASE_TAG: ${{ inputs.tag }}
+        VPM_VALIDATE_ONLY: ${{ inputs['validate-only'] }}
+      run: python3 -B "$GITHUB_ACTION_PATH/publish.py"

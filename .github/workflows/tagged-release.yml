@@ -5,17 +5,23 @@ on:
     tags:
       - "v*.*.*"
 
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published stable tag to retry
+        required: true
+        type: string
+      validate_only:
+        description: Check both listings without uploading
+        type: boolean
+        default: false
+
 jobs:
   build-release:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    env:
-      LISTING_OWNER: hackebein
-      LISTING_REPO: VPM-Listing
-      LISTING_WORKFLOW_ID: build-listing.yml
-      LISTING_REF: main
-
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -73,15 +79,28 @@ jobs:
           token: ${{ secrets.TOKEN }}
           generate_release_notes: true
 
-      - name: Trigger VPM listing rebuild
-        uses: actions/github-script@v8
+  publish-vpmm:
+    if: >-
+      always() &&
+      ((github.event_name == 'push' && needs.build-release.result == 'success') ||
+       (github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch))
+    needs: build-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    environment: vpm-release
+    concurrency:
+      group: vpm-release-${{ inputs.tag || github.ref_name }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
-          github-token: ${{ secrets.TOKEN }}
-          script: |
-            await github.rest.actions.createWorkflowDispatch({
-              owner: process.env.LISTING_OWNER,
-              repo: process.env.LISTING_REPO,
-              workflow_id: process.env.LISTING_WORKFLOW_ID,
-              ref: process.env.LISTING_REF,
-            })
-
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: ./.github/actions/publish-vpmm
+        with:
+          tag: ${{ inputs.tag || github.ref_name }}
+          validate-only: ${{ inputs.validate_only && 'true' || 'false' }}
+        env:
+          VPMM_API_KEY: ${{ secrets.VPMM_API_KEY }}
