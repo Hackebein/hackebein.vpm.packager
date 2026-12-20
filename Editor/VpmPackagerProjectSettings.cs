@@ -7,6 +7,8 @@ using UnityEngine;
 
 namespace hackebein.vpm.packager.editor
 {
+    internal enum ExportDestination { Zip, Vpmm, Both }
+
     internal static class VpmPackagerProjectSettings
     {
         internal const int DefaultVpmmUploadChunkSizeMb = 16;
@@ -24,7 +26,21 @@ namespace hackebein.vpm.packager.editor
         [Serializable]
         internal sealed class Data
         {
-            public bool vpmmUploadEnabled = false;
+            // The previous upload toggle always retained the ZIP. Preserve that choice on upgrade.
+            public bool vpmmUploadEnabled;
+            public bool vpmmUploadOnly;
+
+            public ExportDestination Destination
+            {
+                get => !vpmmUploadEnabled ? ExportDestination.Zip :
+                    vpmmUploadOnly ? ExportDestination.Vpmm : ExportDestination.Both;
+                set
+                {
+                    vpmmUploadEnabled = value != ExportDestination.Zip;
+                    vpmmUploadOnly = value == ExportDestination.Vpmm;
+                }
+            }
+
             public string vpmmBaseUrl = "https://vpmm.dev";
 
             // Currently active key (may or may not be present in keyHistory).

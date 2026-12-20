@@ -2,85 +2,110 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
 
 namespace hackebein.vpm.packager.editor
 {
     internal static class VpmmIndexCache
     {
+        // Published snapshots are read-only. Keep each feed and its validator together on disk.
         internal sealed class CacheData
         {
-            public DateTime lastUpdatedUtc;
-            public Dictionary<string, Dictionary<string, Dictionary<string, object>>> packages =
+            public string etag;
+            public string[] ids = Array.Empty<string>();
+            public readonly Dictionary<string, Dictionary<string, Dictionary<string, object>>> packages =
                 new Dictionary<string, Dictionary<string, Dictionary<string, object>>>(StringComparer.Ordinal);
         }
 
-        private const string CachePath = "Library/VpmPackagerVpmmIndexCache.json";
+        private static string CachePath(string key) => Path.GetFullPath(string.IsNullOrEmpty(key)
+            ? "Library/VpmPackagerVpmmIndexCache.json" : "Library/VpmPackagerVpmmPrivateIndexCache.json");
 
-        internal static string CacheFullPath => Path.GetFullPath(CachePath);
-
-        internal static DateTime CacheWriteTimeUtcOrMin()
+        private static string Source(string url, string key)
         {
+            using (var hash = SHA256.Create())
+                return Convert.ToBase64String(hash.ComputeHash(Encoding.UTF8.GetBytes(url + "\n" + key)));
+        }
+
+        internal static CacheData Load(string url, string key)
+        {
+            // The old merged file has no source, so its private entries cannot be attributed safely.
+            if (!VpmJsonIO.TryReadJsonObjectAtPath(CachePath(key), out var root, out _) ||
+                !root.TryGetValue("source", out var source) || source as string != Source(url, key))
+                return null;
+
+            root.TryGetValue("etag", out var etag);
+            return Parse(root, etag as string, !string.IsNullOrEmpty(key), fromDisk: true);
+        }
+
+        internal static void Save(string url, string key, CacheData cache, CancellationToken token)
+        {
+            var path = CachePath(key);
+            var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
-                var p = CacheFullPath;
-                return File.Exists(p) ? File.GetLastWriteTimeUtc(p) : DateTime.MinValue;
+                var root = new Dictionary<string, object>
+                {
+                    ["source"] = Source(url, key), ["etag"] = cache.etag, ["packages"] = cache.packages
+                };
+                File.WriteAllText(temp, VpmJsonIO.Serialize(root, pretty: false));
+                token.ThrowIfCancellationRequested();
+                if (File.Exists(path)) File.Replace(temp, path, null);
+                else File.Move(temp, path);
             }
-            catch
+            finally
             {
-                return DateTime.MinValue;
-            }
-        }
-
-        internal static bool TryLoad(out CacheData cache)
-        {
-            cache = null;
-            try
-            {
-                if (!File.Exists(Path.GetFullPath(CachePath)))
-                    return false;
-
-                if (!VpmJsonIO.TryReadJsonObjectAtPath(CachePath, out var root, out _))
-                    return false;
-
-                cache = FromRoot(root);
-                return cache != null;
-            }
-            catch
-            {
-                return false;
+                File.Delete(temp);
             }
         }
 
-        internal static CacheData LoadOrDefault()
+        // The wire format wraps versions under "versions". The disk cache only stores the manifests.
+        internal static CacheData Parse(Dictionary<string, object> root, string etag, bool allowEmpty, bool fromDisk = false)
         {
-            return TryLoad(out var cache) ? cache : new CacheData();
-        }
-
-        internal static bool HasCache()
-        {
-            return File.Exists(Path.GetFullPath(CachePath));
-        }
-
-        internal static void Save(CacheData cache)
-        {
-            if (cache == null) cache = new CacheData();
-            var root = ToRoot(cache);
-            VpmJsonIO.TryWriteJsonObjectToPath(CachePath, root, out _);
-        }
-
-        internal static CacheData BuildFromIndexJsons(IEnumerable<Dictionary<string, object>> indices)
-        {
-            var cache = new CacheData
+            if (!TryGetDict(root, "packages", out var packages)) return null;
+            var cache = new CacheData { etag = etag };
+            foreach (var pkg in packages)
             {
-                lastUpdatedUtc = DateTime.UtcNow
-            };
-
-            foreach (var index in indices ?? Array.Empty<Dictionary<string, object>>())
-            {
-                MergeIndexInto(cache, index);
+                if (!(pkg.Value is Dictionary<string, object> info)) return null;
+                var versions = info;
+                if (!fromDisk && !TryGetDict(info, "versions", out versions)) return null;
+                var byVersion = new Dictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
+                foreach (var entry in versions)
+                {
+                    if (!(entry.Value is Dictionary<string, object> manifest)) return null;
+                    if (!string.IsNullOrWhiteSpace(entry.Key)) byVersion[entry.Key.Trim()] = manifest;
+                }
+                if (byVersion.Count > 0 && !string.IsNullOrWhiteSpace(pkg.Key))
+                    cache.packages[pkg.Key.Trim()] = byVersion;
             }
-
+            if (cache.packages.Count == 0 && (!allowEmpty || packages.Count != 0)) return null;
+            cache.ids = SortedIds(cache);
             return cache;
+        }
+
+        private static string[] SortedIds(CacheData cache) => cache.packages.Keys
+            .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(id => id, StringComparer.Ordinal).ToArray();
+
+        internal static CacheData Combine(CacheData shared, CacheData account)
+        {
+            if (shared == null) return account;
+            if (account == null || account.packages.Count == 0) return shared;
+
+            var merged = new CacheData();
+            foreach (var package in shared.packages) merged.packages.Add(package.Key, package.Value);
+            foreach (var package in account.packages)
+            {
+                if (merged.packages.TryGetValue(package.Key, out var versions))
+                {
+                    var all = new Dictionary<string, Dictionary<string, object>>(versions, StringComparer.Ordinal);
+                    foreach (var version in package.Value) all[version.Key] = version.Value;
+                    merged.packages[package.Key] = all;
+                }
+                else merged.packages.Add(package.Key, package.Value);
+            }
+            merged.ids = SortedIds(merged);
+            return merged;
         }
 
         internal static bool TryGetPackageVersions(CacheData cache, string packageName, out List<string> versions)
@@ -113,103 +138,6 @@ namespace hackebein.vpm.packager.editor
 
             manifest = m;
             return manifest != null;
-        }
-
-        private static void MergeIndexInto(CacheData cache, Dictionary<string, object> indexRoot)
-        {
-            if (cache == null || indexRoot == null) return;
-
-            // VCC/VPM index format: { "packages": { "<name>": { "versions": { "<ver>": { ...manifest... }}}}}
-            if (!TryGetDict(indexRoot, "packages", out var packagesObj))
-                return;
-
-            foreach (var pkgKv in packagesObj)
-            {
-                var pkgName = (pkgKv.Key ?? "").Trim();
-                if (pkgName.Length == 0) continue;
-
-                if (!(pkgKv.Value is Dictionary<string, object> pkgInfo))
-                    continue;
-
-                if (!TryGetDict(pkgInfo, "versions", out var versionsObj))
-                    continue;
-
-                foreach (var verKv in versionsObj)
-                {
-                    var ver = (verKv.Key ?? "").Trim();
-                    if (ver.Length == 0) continue;
-
-                    if (!(verKv.Value is Dictionary<string, object> manifest))
-                        continue;
-
-                    if (!cache.packages.TryGetValue(pkgName, out var byVersion))
-                    {
-                        byVersion = new Dictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
-                        cache.packages[pkgName] = byVersion;
-                    }
-
-                    byVersion[ver] = manifest;
-                }
-            }
-        }
-
-        private static CacheData FromRoot(Dictionary<string, object> root)
-        {
-            var cache = new CacheData();
-            try
-            {
-                if (root.TryGetValue("lastUpdatedUtc", out var tObj) && tObj != null &&
-                    DateTime.TryParse(tObj.ToString(), out var dt))
-                {
-                    cache.lastUpdatedUtc = dt.ToUniversalTime();
-                }
-
-                if (TryGetDict(root, "packages", out var pkgs))
-                {
-                    foreach (var pkg in pkgs)
-                    {
-                        var name = (pkg.Key ?? "").Trim();
-                        if (name.Length == 0) continue;
-                        if (!(pkg.Value is Dictionary<string, object> versDictObj)) continue;
-
-                        var byVersion = new Dictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
-                        foreach (var v in versDictObj)
-                        {
-                            var ver = (v.Key ?? "").Trim();
-                            if (ver.Length == 0) continue;
-                            if (v.Value is Dictionary<string, object> manifest)
-                                byVersion[ver] = manifest;
-                        }
-
-                        cache.packages[name] = byVersion;
-                    }
-                }
-
-                return cache;
-            }
-            catch
-            {
-                return null;
-            }
-        }
-
-        private static Dictionary<string, object> ToRoot(CacheData cache)
-        {
-            var root = new Dictionary<string, object>();
-            root["lastUpdatedUtc"] = cache.lastUpdatedUtc.ToString("o");
-
-            var pkgs = new Dictionary<string, object>();
-            foreach (var pkg in cache.packages)
-            {
-                var vers = new Dictionary<string, object>();
-                foreach (var v in pkg.Value)
-                {
-                    vers[v.Key] = v.Value;
-                }
-                pkgs[pkg.Key] = vers;
-            }
-            root["packages"] = pkgs;
-            return root;
         }
 
         private static bool TryGetDict(Dictionary<string, object> root, string key, out Dictionary<string, object> dict)
