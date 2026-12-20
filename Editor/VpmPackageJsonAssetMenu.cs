@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using UnityEditor;
+using UnityEditorInternal;
 
 namespace hackebein.vpm.packager.editor
 {
@@ -19,7 +20,31 @@ namespace hackebein.vpm.packager.editor
             }
 
             var seeds = GetSeedAssetPathsForExport(packageJson);
-            VpmZipExportWindow.Open(packageJson, seeds);
+            InspectExport(packageJson, seeds);
+        }
+
+        // A drop can target the already inspected asset, so selecting it alone is insufficient.
+        private static string _requestedManifest;
+        private static List<string> _requestedSeeds;
+
+        internal static void InspectExport(string manifest, List<string> seeds)
+        {
+            var asset = AssetDatabase.LoadMainAssetAtPath(manifest);
+            if (asset == null) return;
+            _requestedManifest = manifest;
+            _requestedSeeds = seeds;
+            Selection.activeObject = asset;
+            InternalEditorUtility.RepaintAllViews();
+        }
+
+        internal static bool TakeRequest(string manifest, out List<string> seeds)
+        {
+            seeds = null;
+            if (manifest != _requestedManifest || _requestedSeeds == null) return false;
+            seeds = _requestedSeeds;
+            _requestedManifest = null;
+            _requestedSeeds = null;
+            return true;
         }
 
         [MenuItem("Assets/VPM Packager/Export VPM Zip...", true)]

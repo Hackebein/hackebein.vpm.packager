@@ -96,12 +96,20 @@ namespace hackebein.vpm.packager.editor
         private static void UploadZipSingleAsync(string url, string apiKey, string zipPath, Action<string> onSuccess, Action<string> onError)
         {
             var request = new UnityWebRequest(url, UnityWebRequest.kHttpVerbPOST);
-            request.uploadHandler = new UploadHandlerFile(zipPath);
-            request.downloadHandler = new DownloadHandlerBuffer();
-            request.SetRequestHeader("Content-Type", "application/zip");
-            request.SetRequestHeader("Authorization", "Bearer " + apiKey);
-
-            var op = request.SendWebRequest();
+            UnityWebRequestAsyncOperation op;
+            try
+            {
+                request.uploadHandler = new UploadHandlerFile(zipPath);
+                request.downloadHandler = new DownloadHandlerBuffer();
+                request.SetRequestHeader("Content-Type", "application/zip");
+                request.SetRequestHeader("Authorization", "Bearer " + apiKey);
+                op = request.SendWebRequest();
+            }
+            catch
+            {
+                request.Dispose();
+                throw;
+            }
 
             void Tick()
             {
@@ -116,32 +124,29 @@ namespace hackebein.vpm.packager.editor
                 EditorApplication.update -= Tick;
                 EditorUtility.ClearProgressBar();
 
+                // Close UploadHandlerFile before the caller removes a temporary archive on Windows.
+                string error = null;
+                string result = null;
                 try
                 {
+                    var text = request.downloadHandler?.text ?? "";
                     if (request.result != UnityWebRequest.Result.Success)
-                    {
-                        var body = request.downloadHandler != null ? request.downloadHandler.text : "";
-                        onError?.Invoke($"VPMM upload failed ({request.responseCode}): {request.error}\n{body}");
-                        return;
-                    }
-
-                    var text = request.downloadHandler != null ? request.downloadHandler.text : "";
-                    if (TryParseJsonObject(text, out var root, out _) && TryGetNonEmptyString(root, "id", out var jobId))
-                    {
-                        onSuccess?.Invoke(jobId);
-                        return;
-                    }
-
-                    onSuccess?.Invoke(text);
+                        error = $"VPMM upload failed ({request.responseCode}): {request.error}\n{text}";
+                    else
+                        result = TryParseJsonObject(text, out var root, out _) &&
+                                 TryGetNonEmptyString(root, "id", out var jobId) ? jobId : text;
                 }
                 catch (Exception ex)
                 {
-                    onError?.Invoke(ex.Message);
+                    error = ex.Message;
                 }
                 finally
                 {
                     request.Dispose();
                 }
+
+                if (error != null) onError?.Invoke(error);
+                else onSuccess?.Invoke(result);
             }
 
             EditorApplication.update += Tick;
@@ -361,10 +366,17 @@ namespace hackebein.vpm.packager.editor
                 return;
             }
 
-            if (!TryStartChunkRequest(acknowledgedOffset, requestUploadId: null, out var firstChunkError))
+            try
             {
-                stream.Dispose();
-                onError?.Invoke(firstChunkError);
+                if (!TryStartChunkRequest(acknowledgedOffset, requestUploadId: null, out var firstChunkError))
+                {
+                    FinishError(firstChunkError);
+                    return;
+                }
+            }
+            catch (Exception ex)
+            {
+                FinishError(ex.Message);
                 return;
             }
 

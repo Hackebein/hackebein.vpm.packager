@@ -44,7 +44,7 @@ namespace hackebein.vpm.packager.editor
             {
                 DragAndDrop.AcceptDrag();
                 evt.Use();
-                VpmZipExportWindow.Open(assetPath, dragged);
+                VpmPackageJsonAssetMenu.InspectExport(assetPath, dragged);
             }
             else
             {

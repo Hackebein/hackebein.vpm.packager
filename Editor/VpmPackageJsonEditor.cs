@@ -14,10 +14,18 @@ namespace hackebein.vpm.packager.editor
     {
         private readonly VpmPackageJsonInspector _inspector = new VpmPackageJsonInspector();
 
+        // The manifest is the complete editable asset. Unity's second object inspector is empty.
+        public override bool showImportedObject => false;
+
+        protected override void OnHeaderGUI()
+        {
+            if (_inspector.ShowImportSettings) base.OnHeaderGUI();
+        }
+
         public override void OnEnable()
         {
             base.OnEnable();
-            _inspector.OnEnable(ResolveAssetPath());
+            _inspector.OnEnable(ResolveAssetPath(), Repaint);
         }
 
         public override void OnDisable()
@@ -45,9 +53,15 @@ namespace hackebein.vpm.packager.editor
     {
         private readonly VpmPackageJsonInspector _inspector = new VpmPackageJsonInspector();
 
+        protected override void OnHeaderGUI()
+        {
+            if (!VpmPackageJsonInspector.IsManifest(AssetDatabase.GetAssetPath(target)))
+                base.OnHeaderGUI();
+        }
+
         private void OnEnable()
         {
-            _inspector.OnEnable(AssetDatabase.GetAssetPath(target));
+            _inspector.OnEnable(AssetDatabase.GetAssetPath(target), Repaint);
         }
 
         private void OnDisable()
@@ -58,7 +72,7 @@ namespace hackebein.vpm.packager.editor
         public override void OnInspectorGUI()
         {
             var path = AssetDatabase.GetAssetPath(target);
-            if (!string.Equals(Path.GetFileName(path), "package.json", StringComparison.OrdinalIgnoreCase))
+            if (!VpmPackageJsonInspector.IsManifest(path))
             {
                 DrawDefaultInspector();
                 return;
@@ -79,230 +93,322 @@ namespace hackebein.vpm.packager.editor
         }
 
         private string _assetPath;
-        private bool _isPackageJson;
         private string _loadError;
-
+        private string _saveError;
         private VpmPackageManifestModel _model;
-
         private List<StringPair> _vpmDeps = new List<StringPair>();
         private List<StringPair> _legacyFolders = new List<StringPair>();
         private List<StringPair> _legacyFiles = new List<StringPair>();
         private List<string> _legacyPackages = new List<string>();
-
-        private Vector2 _scroll;
-        private bool _showRawJson;
         private string _rawJson;
-        private bool _dirty;
-
-        // Cached VPMM/index state to keep the inspector responsive.
-        private VpmPackagerProjectSettings.Data _vpmmSettings;
-        private bool _autoDownloadTriggered;
+        private string _savedVersion;
+        private bool _dirty, _review, _reviewRelease, _showSettings, _showDeps, _showAdvanced, _showRawJson;
+        private bool _showManifest = true, _showAuthor = true, _showExport = true;
+        internal bool ShowImportSettings { get; private set; }
+        private bool _showFolders, _showFiles, _showPackages;
+        private readonly VpmAutocomplete _ids = new VpmAutocomplete("Suggest package IDs");
+        private readonly VpmAutocomplete _licenses = new VpmAutocomplete("Suggest licenses", VpmLicenseIds.Values, "Optional");
+        private VpmExportPanel _export;
+        private VpmExportJob _job;
+        private Action _repaint;
+        private VpmPackagerProjectSettings.Data _settings;
         private VpmmIndexCache.CacheData _indexCache;
-        private bool _indexCacheAvailable;
-        private DateTime _indexCacheLastUpdatedUtc;
-        private DateTime _indexCacheFileWriteTimeUtc;
-        private double _nextCachePollTime;
-
         private bool _depWarningsDirty = true;
-        private List<string> _depWarningsCache = new List<string>();
+        private readonly List<string> _depWarningsCache = new List<string>();
+        private string _editingDependency;
+        private string _lastPackage;
+        private string _lastRelease;
 
-        private bool _versionInfoDirty = true;
-        private bool _versionExistsCache;
-
-        public void OnEnable(string assetPath)
+        public void OnEnable(string assetPath, Action repaint)
         {
             _assetPath = assetPath;
+            _repaint = repaint;
+            if (!IsManifest(assetPath)) return;
+            _job = new VpmExportJob(() => _repaint?.Invoke());
+            _settings = VpmPackagerProjectSettings.Load();
             Reload();
-            _vpmmSettings = VpmPackagerProjectSettings.Load();
-            ForceRefreshIndexCache();
-
-            if (!_indexCacheAvailable && !_autoDownloadTriggered)
-            {
-                _autoDownloadTriggered = true;
-                VpmmIndexDownloader.EnsureCacheAsync(_vpmmSettings);
-            }
+            VpmmIndexDownloader.Subscribe(_settings, IndexChanged);
+            EditorApplication.projectChanged += ProjectChanged;
         }
 
         public void OnDisable()
         {
+            EditorApplication.projectChanged -= ProjectChanged;
+            VpmmIndexDownloader.Unsubscribe(IndexChanged);
+            _export?.SaveSelectionOverrides();
+            _export = null;
+            _repaint = null;
+        }
+
+        internal static bool IsManifest(string path) =>
+            string.Equals(Path.GetFileName(path), "package.json", StringComparison.OrdinalIgnoreCase);
+
+        private void ProjectChanged()
+        {
+            _ids.SetValues(VpmPackageIds.Collect(VpmJsonIO.GetEmbeddedPackageFolderName(_assetPath), _indexCache));
+            _export?.RebuildEntries();
+            _repaint?.Invoke();
+        }
+
+        private void IndexChanged(VpmmIndexCache.CacheData cache)
+        {
+            _indexCache = cache;
+            _ids.SetValues(VpmPackageIds.Collect(VpmJsonIO.GetEmbeddedPackageFolderName(_assetPath), cache));
+            _depWarningsDirty = true;
+            _lastPackage = _lastRelease = null;
+            _reviewRelease = false;
+            _repaint?.Invoke();
         }
 
         public void OnInspectorGUI(string assetPath)
         {
-            if (!string.IsNullOrWhiteSpace(assetPath) &&
-                !string.Equals(_assetPath, assetPath, StringComparison.Ordinal))
+            if (!IsManifest(assetPath)) return;
+            if (_assetPath != assetPath)
             {
-                _assetPath = assetPath;
-                Reload();
+                var repaint = _repaint;
+                OnDisable();
+                OnEnable(assetPath, repaint);
             }
 
-            var prevGuiEnabled = GUI.enabled;
-            // Unity can disable GUI for some text assets/package manifests; we still want editable controls.
-            GUI.enabled = true;
+            var enabled = GUI.enabled;
+            var labelWidth = EditorGUIUtility.labelWidth;
             try
             {
-                PollIndexCacheThrottled();
-
-                _isPackageJson = string.Equals(Path.GetFileName(_assetPath), "package.json", StringComparison.OrdinalIgnoreCase);
-                if (!_isPackageJson)
+                GUI.enabled = true;
+                EditorGUIUtility.labelWidth = VpmInspectorGui.Narrow ? 88 : 104;
+                if (Event.current.type == EventType.Layout && VpmPackageJsonAssetMenu.TakeRequest(_assetPath, out var seeds))
                 {
-                    EditorGUILayout.HelpBox("Not a package.json asset.", MessageType.Info);
-                    return;
+                    _export?.SaveSelectionOverrides();
+                    _export = new VpmExportPanel(_assetPath, seeds);
+                    _showExport = true;
                 }
-
-                var canWrite = CanWriteToAssetPath(_assetPath, out var cannotWriteReason);
-                if (!canWrite && !string.IsNullOrWhiteSpace(cannotWriteReason))
-                    EditorGUILayout.HelpBox(cannotWriteReason, MessageType.Info);
-
-                using (new EditorGUILayout.HorizontalScope())
-                {
-                    EditorGUILayout.LabelField("VPM package.json", EditorStyles.boldLabel);
-                    GUILayout.FlexibleSpace();
-                    if (GUILayout.Button("Reload", GUILayout.Width(80)))
-                        Reload();
-                }
-
-                using (new EditorGUI.DisabledScope(true))
-                {
-                    EditorGUILayout.TextField("Path", _assetPath);
-                }
-
-                // VPMM section near the top (base URL is stored in ProjectSettings and can be edited there if needed).
-                DrawVpmmSettings();
-                EditorGUILayout.Space(8);
-
-                if (!string.IsNullOrEmpty(_loadError))
-                {
-                    EditorGUILayout.HelpBox(_loadError, MessageType.Error);
-                    if (GUILayout.Button("Open Raw JSON"))
-                        _showRawJson = true;
-                }
-
-                if (_model == null)
-                {
-                    DrawRawJson();
-                    return;
-                }
-
-                DrawValidation();
-
-                EditorGUI.BeginChangeCheck();
-
-                _scroll = EditorGUILayout.BeginScrollView(_scroll);
-                DrawCoreFields();
-                EditorGUILayout.Space(8);
-                DrawAuthorFields();
-                EditorGUILayout.Space(8);
-                DrawStringMap("VPM Dependencies", _vpmDeps, help: "Package -> version/range. Example: com.vrchat.avatars -> 3.10.x");
-                DrawVpmDependencyIndexWarnings();
-                EditorGUILayout.Space(8);
-                DrawStringMap("Legacy Folders", _legacyFolders, help: "Assets\\\\OldFolderPath -> optional GUID");
-                EditorGUILayout.Space(8);
-                DrawStringMap("Legacy Files", _legacyFiles, help: "Assets\\\\OldFilePath -> optional GUID");
-                EditorGUILayout.Space(8);
-                DrawStringList("Legacy Packages", _legacyPackages, help: "Package names to remove when installing this package.");
-                EditorGUILayout.EndScrollView();
-
-                if (EditorGUI.EndChangeCheck())
-                {
-                    _dirty = true;
-                    _depWarningsDirty = true;
-                    _versionInfoDirty = true;
-                }
-
-                EditorGUILayout.Space(8);
-
-                var folderMismatch = HasEmbeddedFolderNameMismatch();
-                if (folderMismatch)
-                    EditorGUILayout.HelpBox("Fix `name` to match the folder (or rename the folder) before Apply.", MessageType.Error);
-
-                using (new EditorGUILayout.HorizontalScope())
-                {
-                    using (new EditorGUI.DisabledScope(!_dirty || !canWrite || folderMismatch))
-                    {
-                        if (GUILayout.Button("Apply", GUILayout.Height(28)))
-                            Apply();
-                    }
-
-                    if (GUILayout.Button("Open File", GUILayout.Height(28)))
-                        EditorUtility.RevealInFinder(VpmJsonIO.ToFullPath(_assetPath));
-
-                    if (GUILayout.Button("Export…", GUILayout.Height(28)))
-                        ExportZip();
-                }
-
-                EditorGUILayout.Space(6);
-                DrawRawJson();
+                DrawInspector();
             }
             finally
             {
-                GUI.enabled = prevGuiEnabled;
+                EditorGUIUtility.labelWidth = labelWidth;
+                GUI.enabled = enabled;
             }
         }
 
-        private void DrawCoreFields()
+        private void ShowPackageMenu()
         {
-            EditorGUILayout.LabelField("Core", EditorStyles.boldLabel);
-
-            _model.name = EditorGUILayout.TextField("name", _model.name);
-            _model.displayName = EditorGUILayout.TextField("displayName", _model.displayName);
-            DrawVersionFieldWithFillButton();
-            _model.description = EditorGUILayout.TextField("description", _model.description);
-            _model.unity = EditorGUILayout.TextField("unity", _model.unity);
-            _model.license = EditorGUILayout.TextField("license", _model.license);
-
-            EditorGUILayout.Space(4);
-            _model.changelogUrl = EditorGUILayout.TextField("changelogUrl", _model.changelogUrl);
+            var menu = new GenericMenu();
+            menu.AddItem(new GUIContent("Open manifest"), false,
+                () => AssetDatabase.OpenAsset(AssetDatabase.LoadMainAssetAtPath(_assetPath)));
+            menu.AddItem(new GUIContent("Reload manifest"), false, Reload);
+            menu.AddItem(new GUIContent("Show file location"), false,
+                () => EditorUtility.RevealInFinder(VpmJsonIO.ToFullPath(_assetPath)));
+            menu.AddItem(new GUIContent("View raw JSON"), _showRawJson, () =>
+            {
+                _showRawJson = _showAdvanced = true;
+                _repaint?.Invoke();
+            });
+            if (AssetImporter.GetAtPath(_assetPath) is PackageManifestImporter)
+            {
+                menu.AddSeparator("");
+                menu.AddItem(new GUIContent("Show import settings"), ShowImportSettings, ToggleImportSettings);
+            }
+            menu.ShowAsContext();
         }
 
-        private void DrawVersionFieldWithFillButton()
+        internal void ToggleImportSettings()
         {
-            var haveCache = _indexCacheAvailable;
-            var cache = _indexCache;
-            var packageName = (_model.name ?? "").Trim();
-            var version = (_model.version ?? "").Trim();
+            ShowImportSettings = !ShowImportSettings;
+            _repaint?.Invoke();
+        }
 
-            var hasPkg = haveCache && !string.IsNullOrWhiteSpace(packageName) && cache.packages.ContainsKey(packageName);
-            var versionExists = hasPkg && !string.IsNullOrWhiteSpace(version) && cache.packages[packageName].ContainsKey(version);
-            var canFill = hasPkg && (string.IsNullOrWhiteSpace(version) || versionExists);
-
-            using (new EditorGUILayout.HorizontalScope())
+        private void DrawInspector()
+        {
+            VpmInspectorGui.Header(string.IsNullOrEmpty(_model?.displayName) ? "Untitled package" : _model.displayName,
+                ref _showSettings, ShowPackageMenu);
+            if (_showSettings) DrawVpmmSettings();
+            if (_model == null)
             {
-                EditorGUI.BeginChangeCheck();
-                _model.version = EditorGUILayout.TextField("version", _model.version);
-                if (EditorGUI.EndChangeCheck())
-                    _versionInfoDirty = true;
+                EditorGUILayout.HelpBox(_loadError, MessageType.Error);
+                DrawRawJson();
+                if (GUILayout.Button("Reload")) Reload();
+                return;
+            }
 
-                using (new EditorGUI.DisabledScope(!canFill))
+            if (_export == null) _export = new VpmExportPanel(_assetPath);
+            DrawManifest();
+            var author = string.IsNullOrWhiteSpace(_model.author.name) ? "No author" : _model.author.name;
+            if (VpmInspectorGui.Section("Author & links", ref _showAuthor, _showAuthor ? "" : author))
+            {
+                Text("Name", ref _model.author.name, "Author name");
+                Text("Email", ref _model.author.email, "Optional");
+                Text("Website", ref _model.author.url, "https://");
+                Text("Changelog", ref _model.changelogUrl, "https://");
+            }
+
+            if (VpmInspectorGui.Section("Dependencies", ref _showDeps, _vpmDeps.Count.ToString(), "+", () =>
+            {
+                _showDeps = true;
+                _vpmDeps.Add(new StringPair());
+                Changed();
+            }))
+            {
+                DrawPairs(_vpmDeps, true);
+                DrawVpmDependencyIndexWarnings();
+            }
+
+            if (VpmInspectorGui.Section("Advanced", ref _showAdvanced, "Legacy & raw JSON"))
+            {
+                EditorGUILayout.SelectableLabel(_assetPath, EditorStyles.textField, GUILayout.Height(EditorGUIUtility.singleLineHeight));
+                _showFolders = EditorGUILayout.Foldout(_showFolders, $"Legacy folders ({_legacyFolders.Count})", true);
+                if (_showFolders) DrawPairs(_legacyFolders, false);
+                _showFiles = EditorGUILayout.Foldout(_showFiles, $"Legacy files ({_legacyFiles.Count})", true);
+                if (_showFiles) DrawPairs(_legacyFiles, false);
+                _showPackages = EditorGUILayout.Foldout(_showPackages, $"Legacy packages ({_legacyPackages.Count})", true);
+                if (_showPackages) DrawLegacyPackages();
+                DrawRawJson();
+            }
+
+            var canWrite = CanWriteToAssetPath(_assetPath, out var reason);
+            if (!canWrite) EditorGUILayout.HelpBox(reason, MessageType.Info);
+            var valid = Validate();
+            if (!string.IsNullOrEmpty(_saveError)) EditorGUILayout.HelpBox(_saveError, MessageType.Error);
+
+            var destination = _settings.Destination;
+            if (VpmInspectorGui.Section("Export", ref _showExport, _export.Summary(destination, _showExport)))
+            {
+                _export.Draw(_settings, _model);
+                if (destination != _settings.Destination) _review = false;
+            }
+            var unavailable = _export.Unavailable(_settings);
+            if (unavailable != null) EditorGUILayout.HelpBox(unavailable, MessageType.Warning);
+            DrawActions(canWrite && valid, unavailable == null && !VpmExportJob.Busy);
+        }
+
+        private void Changed()
+        {
+            _dirty = _depWarningsDirty = true;
+            _review = _reviewRelease = false;
+            _saveError = null;
+        }
+
+        private void Text(string label, ref string value, string placeholder = null)
+        {
+            var field = EditorGUI.PrefixLabel(EditorGUILayout.GetControlRect(), new GUIContent(label));
+            var next = VpmInspectorGui.TextInput(field, "vpm." + label, value, placeholder);
+            if (next == value) return;
+            value = next;
+            Changed();
+        }
+
+        private void DrawManifest()
+        {
+            if (_lastPackage != _model.name)
+            {
+                _lastPackage = _model.name;
+                _lastRelease = VpmmIndexCache.TryGetPackageVersions(_indexCache, _lastPackage, out var versions)
+                    ? PickLatestVersion(versions) : null;
+            }
+
+            var exists = VpmmIndexCache.TryGetManifest(_indexCache, _model.name, _model.version, out _);
+            var release = exists ? _model.version : _lastRelease;
+            var action = !_showManifest || string.IsNullOrEmpty(release) ? null :
+                (release == _lastRelease ? "Last release " : "Load ") + release;
+            var version = string.IsNullOrWhiteSpace(_model.version) ? "No version" : "v" + _model.version;
+            if (VpmInspectorGui.Section("Manifest", ref _showManifest, _showManifest ? "" : version,
+                action, () => _reviewRelease = !_reviewRelease, historyIcon: true))
+            {
+                if (_reviewRelease && action != null)
                 {
-                    var content = EditorGUIUtility.IconContent("CloudDownload");
-                    if (content == null || content.image == null)
-                        content = new GUIContent("↓", "Fill fields from released version");
-                    else
-                        content.tooltip = "Fill fields from released version";
-
-                    if (GUILayout.Button(content, GUILayout.Width(28), GUILayout.Height(18)))
+                    EditorGUILayout.HelpBox($"Replace the current fields with version {release}?", MessageType.Info);
+                    using (new EditorGUILayout.HorizontalScope())
                     {
-                        var targetVersion = version;
-                        if (string.IsNullOrWhiteSpace(targetVersion))
-                            targetVersion = PickLatestVersion(cache.packages[packageName].Keys);
-
-                        if (!string.IsNullOrWhiteSpace(targetVersion) && cache.packages[packageName].TryGetValue(targetVersion, out var manifest))
+                        if (GUILayout.Button("Load version") &&
+                            VpmmIndexCache.TryGetManifest(_indexCache, _model.name, release, out var manifest))
+                        {
+                            GUI.FocusControl(null);
                             ApplyManifestToEditor(manifest);
+                            Changed();
+                        }
+                        if (GUILayout.Button("Cancel")) _reviewRelease = false;
+                    }
+                }
+                Text("Display name", ref _model.displayName);
+                var rect = EditorGUI.PrefixLabel(EditorGUILayout.GetControlRect(), new GUIContent("Package ID"));
+                var name = _ids.Field(rect, "vpm.id", _model.name, Array.Empty<string>());
+                name = _ids.Suggestions("vpm.id", name);
+                if (name != _model.name) { _model.name = name; Changed(); }
+                DrawVersion();
+                string license;
+                if (VpmInspectorGui.Narrow)
+                {
+                    Text("Unity version", ref _model.unity);
+                    var field = EditorGUI.PrefixLabel(EditorGUILayout.GetControlRect(), new GUIContent("License"));
+                    license = _licenses.Field(field, "vpm.license", _model.license, Array.Empty<string>());
+                }
+                else
+                {
+                    using (new EditorGUILayout.HorizontalScope())
+                    {
+                        Text("Unity version", ref _model.unity);
+                        GUILayout.Label("License", GUILayout.Width(48));
+                        var field = EditorGUILayout.GetControlRect(false, EditorGUIUtility.singleLineHeight,
+                            GUILayout.Width(Mathf.Min(156, EditorGUIUtility.currentViewWidth - 240)));
+                        license = _licenses.Field(field, "vpm.license", _model.license, Array.Empty<string>());
+                    }
+                }
+                license = _licenses.Suggestions("vpm.license", license);
+                if (license != _model.license) { _model.license = license; Changed(); }
+                var area = EditorGUI.PrefixLabel(EditorGUILayout.GetControlRect(false, 56), new GUIContent("Description"));
+                var description = EditorGUI.TextArea(area, _model.description, EditorStyles.textArea);
+                if (description != _model.description) { _model.description = description; Changed(); }
+            }
+            if (exists) EditorGUILayout.HelpBox("This version already exists in the VPMM index.", MessageType.Warning);
+        }
+
+        // All three shortcuts are relative to the same baseline, even if clicked in succession.
+        internal static string NextVersion(string baseline, int part)
+        {
+            var core = (baseline ?? "").Split('-', '+')[0].Split('.');
+            if (core.Length != 3 || part < 0 || part > 2) return null;
+            var numbers = new int[3];
+            for (var i = 0; i < 3; i++)
+                if (!int.TryParse(core[i], out numbers[i]) || numbers[i] < 0) return null;
+            if (numbers[part] == int.MaxValue) return null;
+            numbers[part]++;
+            for (var i = part + 1; i < 3; i++) numbers[i] = 0;
+            return string.Join(".", numbers);
+        }
+
+        private void DrawVersion()
+        {
+            var baseline = _lastRelease ?? _savedVersion;
+            var rect = EditorGUILayout.GetControlRect(false, VpmInspectorGui.Narrow ? 42 : 20);
+            var buttons = rect;
+            if (VpmInspectorGui.Narrow)
+            {
+                buttons.yMin += 22;
+                rect.height = 19;
+            }
+            else
+            {
+                buttons.xMin = buttons.xMax - 154;
+                rect.xMax = buttons.x - 4;
+            }
+
+            var version = EditorGUI.TextField(rect, "Version", _model.version);
+            for (var i = 0; i < 3; i++)
+            {
+                var next = NextVersion(baseline, 2 - i);
+                var button = new Rect(buttons.x + i * buttons.width / 3, buttons.y, buttons.width / 3, buttons.height);
+                var style = i == 0 ? EditorStyles.miniButtonLeft : i == 1 ? EditorStyles.miniButtonMid : EditorStyles.miniButtonRight;
+                var text = i == 0 ? "Patch" : i == 1 ? "Minor" : "Major";
+                using (new EditorGUI.DisabledScope(next == null))
+                {
+                    if (GUI.Toggle(button, next == version, new GUIContent(text, next ?? "Enter a version first"), style) && version != next)
+                    {
+                        GUI.FocusControl(null);
+                        version = next;
                     }
                 }
             }
-
-            if (_versionInfoDirty)
-            {
-                _versionExistsCache = versionExists;
-                _versionInfoDirty = false;
-            }
-
-            if (_versionExistsCache)
-            {
-                EditorGUILayout.HelpBox("This version already exists in the index (already released).", MessageType.Warning);
-            }
+            if (version != _model.version) { _model.version = version; Changed(); }
         }
 
         private static string PickLatestVersion(IEnumerable<string> versions)
@@ -338,30 +444,23 @@ namespace hackebein.vpm.packager.editor
             _legacyFolders = ToList(_model.legacyFolders);
             _legacyFiles = ToList(_model.legacyFiles);
             _legacyPackages = _model.legacyPackages != null ? _model.legacyPackages.ToList() : new List<string>();
-
-            _dirty = true;
-        }
-
-        private void DrawAuthorFields()
-        {
-            EditorGUILayout.LabelField("Author", EditorStyles.boldLabel);
-
-            _model.author.name = EditorGUILayout.TextField("author.name", _model.author.name);
-            _model.author.email = EditorGUILayout.TextField("author.email", _model.author.email);
-            _model.author.url = EditorGUILayout.TextField("author.url", _model.author.url);
         }
 
         private void DrawVpmDependencyIndexWarnings()
         {
-            if (!_indexCacheAvailable) return;
+            if (_indexCache == null) return;
             if (_indexCache.packages == null || _indexCache.packages.Count == 0) return;
 
-            if (_depWarningsDirty)
+            if (_depWarningsDirty || _editingDependency != _ids.EditingControl)
             {
-                _depWarningsCache = new List<string>();
+                _editingDependency = _ids.EditingControl;
+                _depWarningsCache.Clear();
 
-                foreach (var row in _vpmDeps)
+                for (var i = 0; i < _vpmDeps.Count; i++)
                 {
+                    // A partial ID may have no matches until the background refresh finishes.
+                    if (_editingDependency == "vpm.dep." + i) continue;
+                    var row = _vpmDeps[i];
                     if (row == null) continue;
                     var depName = (row.key ?? "").Trim();
                     var depRange = (row.value ?? "").Trim();
@@ -388,122 +487,201 @@ namespace hackebein.vpm.packager.editor
                 EditorGUILayout.HelpBox(w, MessageType.Warning);
         }
 
-        private void DrawValidation()
+        private void DrawPairs(List<StringPair> entries, bool dependencies)
         {
-            var issues = _model.ValidateForVpm().ToList();
-            var folderMismatch = GetEmbeddedFolderNameMismatchMessage();
-            if (!string.IsNullOrEmpty(folderMismatch))
+            var narrow = EditorGUIUtility.currentViewWidth < 430;
+            if (!narrow)
             {
-                issues.Insert(0, new VpmPackageManifestModel.ValidationIssue(
-                    VpmPackageManifestModel.ValidationIssue.Severity.Error,
-                    folderMismatch));
+                var heading = EditorGUILayout.GetControlRect(false, 16);
+                var valueWidth = (heading.width - 30) * .39f;
+                EditorGUI.LabelField(heading, dependencies ? "Package ID" : "Legacy path", EditorStyles.miniLabel);
+                heading.xMin = heading.xMax - valueWidth - 24;
+                EditorGUI.LabelField(heading, dependencies ? "Version range" : "GUID (optional)", EditorStyles.miniLabel);
             }
+            else EditorGUILayout.LabelField(dependencies ? "Package ID and version range" : "Legacy path and optional GUID", EditorStyles.miniLabel);
 
-            if (issues.Count == 0) return;
-
-            foreach (var issue in issues)
+            for (var i = 0; i < entries.Count; i++)
             {
-                var type = MessageType.None;
-                switch (issue.severity)
+                var row = entries[i];
+                var rect = EditorGUILayout.GetControlRect(false, narrow ? 42 : 20);
+                var remove = new Rect(rect.xMax - 21, rect.y, 21, 20);
+                rect.xMax -= 24;
+                var range = rect;
+                if (narrow)
                 {
-                    case VpmPackageManifestModel.ValidationIssue.Severity.Info:
-                        type = MessageType.Info;
-                        break;
-                    case VpmPackageManifestModel.ValidationIssue.Severity.Warning:
-                        type = MessageType.Warning;
-                        break;
-                    case VpmPackageManifestModel.ValidationIssue.Severity.Error:
-                        type = MessageType.Error;
-                        break;
+                    rect.height = 19;
+                    range.yMin += 22;
+                }
+                else
+                {
+                    range.xMin += rect.width * .61f;
+                    rect.xMax = range.x - 4;
                 }
 
-                EditorGUILayout.HelpBox(issue.message, type);
+                var control = "vpm.dep." + i;
+                var key = dependencies
+                    ? _ids.Field(rect, control, row.key, entries.Where(r => r != row).Select(r => r.key).Append(_model.name))
+                    : EditorGUI.TextField(rect, row.key);
+                var value = EditorGUI.TextField(range, row.value);
+                if (GUI.Button(remove, new GUIContent("×", "Remove entry"), EditorStyles.miniButton))
+                {
+                    _ids.Close();
+                    entries.RemoveAt(i);
+                    Changed();
+                    break;
+                }
+                if (dependencies) key = _ids.Suggestions(control, key);
+                if (key == row.key && value == row.value) continue;
+                row.key = key;
+                row.value = value;
+                Changed();
+            }
+            if (GUILayout.Button(dependencies ? "+ Add dependency" : "+ Add entry", EditorStyles.miniButton))
+            {
+                entries.Add(new StringPair());
+                Changed();
             }
         }
 
-        private string GetEmbeddedFolderNameMismatchMessage()
+        private void DrawLegacyPackages()
+        {
+            for (var i = 0; i < _legacyPackages.Count; i++)
+            {
+                var rect = EditorGUILayout.GetControlRect();
+                var remove = new Rect(rect.xMax - 21, rect.y, 21, rect.height);
+                rect.xMax -= 24;
+                var control = "vpm.legacy." + i;
+                var key = _ids.Field(rect, control, _legacyPackages[i], Array.Empty<string>());
+                if (GUI.Button(remove, "×", EditorStyles.miniButton))
+                {
+                    _legacyPackages.RemoveAt(i);
+                    _ids.Close();
+                    Changed();
+                    break;
+                }
+                key = _ids.Suggestions(control, key);
+                if (key == _legacyPackages[i]) continue;
+                _legacyPackages[i] = key;
+                Changed();
+            }
+            if (GUILayout.Button("+ Add package", EditorStyles.miniButton))
+            {
+                _legacyPackages.Add("");
+                Changed();
+            }
+        }
+
+        private string InvalidEntry()
         {
             var folder = VpmJsonIO.GetEmbeddedPackageFolderName(_assetPath);
-            if (string.IsNullOrEmpty(folder) || _model == null) return null;
-
-            var packageName = (_model.name ?? "").Trim();
-            if (string.IsNullOrEmpty(packageName)) return null;
-
-            if (string.Equals(folder, packageName, StringComparison.Ordinal))
-                return null;
-
-            return
-                "`name` must match the Packages folder name for embedded packages. " +
-                $"Folder is \"{folder}\" but name is \"{packageName}\". " +
-                "A mismatch makes Unity import package.json from a virtual path that does not exist on disk (Import Error Code 4 / mtime 0001-01-01).";
+            if (folder.Length > 0 && _model.name != folder) return $"Package ID must match the folder {folder}.";
+            if (_vpmDeps.Any(d => string.IsNullOrWhiteSpace(d.key) || string.IsNullOrWhiteSpace(d.value)))
+                return "Each dependency needs a package ID and a version range.";
+            if (_vpmDeps.Any(d => string.Equals(d.key.Trim(), _model.name.Trim(), StringComparison.OrdinalIgnoreCase)))
+                return "A package cannot depend on itself.";
+            if (_vpmDeps.Select(d => d.key.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).Count() != _vpmDeps.Count)
+                return "A dependency ID is listed twice.";
+            return null;
         }
 
-        private bool HasEmbeddedFolderNameMismatch()
+        private bool Validate()
         {
-            return !string.IsNullOrEmpty(GetEmbeddedFolderNameMismatchMessage());
-        }
-
-        private static void DrawStringMap(string title, List<StringPair> list, string help)
-        {
-            EditorGUILayout.LabelField(title, EditorStyles.boldLabel);
-            if (!string.IsNullOrWhiteSpace(help))
-                EditorGUILayout.HelpBox(help, MessageType.None);
-
-            if (list.Count == 0)
+            var invalid = InvalidEntry();
+            if (invalid != null)
             {
-                EditorGUILayout.LabelField("(none)", EditorStyles.miniLabel);
-            }
-
-            var removeAt = -1;
-
-            for (var i = 0; i < list.Count; i++)
-            {
-                var row = list[i] ?? (list[i] = new StringPair());
-
-                using (new EditorGUILayout.HorizontalScope())
+                EditorGUILayout.HelpBox(invalid, MessageType.Error);
+                var folder = VpmJsonIO.GetEmbeddedPackageFolderName(_assetPath);
+                if (!string.IsNullOrEmpty(folder) && folder != _model.name && GUILayout.Button("Use folder ID"))
                 {
-                    row.key = EditorGUILayout.TextField(row.key, GUILayout.MinWidth(120));
-                    row.value = EditorGUILayout.TextField(row.value, GUILayout.MinWidth(80));
-
-                    if (GUILayout.Button("X", GUILayout.Width(22)))
-                        removeAt = i;
+                    GUI.FocusControl(null);
+                    _model.name = folder;
+                    Changed();
                 }
             }
-
-            if (removeAt >= 0 && removeAt < list.Count)
-                list.RemoveAt(removeAt);
-
-            if (GUILayout.Button("Add", GUILayout.Width(80)))
-                list.Add(new StringPair());
+            _model.vpmDependencies = FromList(_vpmDeps);
+            var valid = invalid == null;
+            foreach (var issue in _model.ValidateForVpm())
+            {
+                var error = issue.severity == VpmPackageManifestModel.ValidationIssue.Severity.Error;
+                valid &= !error;
+                EditorGUILayout.HelpBox(issue.message, error ? MessageType.Error :
+                    issue.severity == VpmPackageManifestModel.ValidationIssue.Severity.Warning ? MessageType.Warning : MessageType.Info);
+            }
+            return valid;
         }
 
-        private static void DrawStringList(string title, List<string> list, string help)
+        private void DrawActions(bool canApply, bool canExport)
         {
-            EditorGUILayout.LabelField(title, EditorStyles.boldLabel);
-            if (!string.IsNullOrWhiteSpace(help))
-                EditorGUILayout.HelpBox(help, MessageType.None);
-
-            if (list.Count == 0)
+            EditorGUILayout.Space(4);
+            if (!string.IsNullOrWhiteSpace(_job.Message))
             {
-                EditorGUILayout.LabelField("(none)", EditorStyles.miniLabel);
+                EditorGUILayout.HelpBox(_job.Message, _job.Failed ? MessageType.Error : MessageType.Info);
+                if (_job.SavedPath != null && GUILayout.Button("Show ZIP", EditorStyles.miniButton))
+                    EditorUtility.RevealInFinder(_job.SavedPath);
+            }
+            if (_review && _dirty)
+            {
+                EditorGUILayout.HelpBox("Include your unapplied edits in the export?", MessageType.Info);
+                using (new EditorGUI.DisabledScope(!canExport))
+                {
+                    using (new EditorGUI.DisabledScope(!canApply))
+                        if (GUILayout.Button("Apply and continue") && Apply()) Export();
+                    if (GUILayout.Button("Use saved manifest")) Export();
+                }
+                if (GUILayout.Button("Cancel")) _review = false;
+                return;
             }
 
-            var removeAt = -1;
-            for (var i = 0; i < list.Count; i++)
+            // A 320-point dock can leave only 307 points with the vertical scrollbar.
+            var stackStatus = EditorGUIUtility.currentViewWidth < 285;
+            if (_dirty && stackStatus) VpmInspectorGui.Edited(18);
+            using (new EditorGUILayout.HorizontalScope())
             {
-                using (new EditorGUILayout.HorizontalScope())
+                if (_dirty && !stackStatus) VpmInspectorGui.Edited(26);
+                GUILayout.FlexibleSpace();
+                using (new EditorGUI.DisabledScope(!_dirty))
                 {
-                    list[i] = EditorGUILayout.TextField(list[i] ?? "");
-                    if (GUILayout.Button("X", GUILayout.Width(22)))
-                        removeAt = i;
+                    if (GUILayout.Button("Revert", GUILayout.Height(26))) Reload();
+                    using (new EditorGUI.DisabledScope(!canApply))
+                        if (GUILayout.Button("Apply", GUILayout.Height(26))) Apply();
+                }
+                using (new EditorGUI.DisabledScope(!canExport))
+                {
+                    if (VpmInspectorGui.Primary(VpmExportJob.Busy ? "Working…" : VpmExportPanel.ActionLabel(_settings.Destination),
+                        _settings.Destination))
+                    {
+                        if (_dirty) _review = true;
+                        else Export();
+                    }
                 }
             }
+        }
 
-            if (removeAt >= 0 && removeAt < list.Count)
-                list.RemoveAt(removeAt);
-
-            if (GUILayout.Button("Add", GUILayout.Width(80)))
-                list.Add("");
+        private void Export()
+        {
+            _review = false;
+            _saveError = null;
+            try
+            {
+                if (!VpmJsonIO.TryReadJsonObjectAtAssetPath(_assetPath, out var root, out var error))
+                {
+                    _saveError = error;
+                    return;
+                }
+                var saved = VpmPackageManifestModel.FromRawRoot(root);
+                var issue = saved.ValidateForVpm().FirstOrDefault(i =>
+                    i.severity == VpmPackageManifestModel.ValidationIssue.Severity.Error);
+                if (issue.message != null)
+                {
+                    _saveError = "Saved manifest: " + issue.message;
+                    return;
+                }
+                var localPath = _settings.Destination == ExportDestination.Vpmm ? null : _export.OutputPath(saved.name, saved.version);
+                _export.SaveSelectionOverrides();
+                _job.Run(_assetPath, _export.Selected.ToArray(), localPath, _settings);
+                _settings = VpmPackagerProjectSettings.Load();
+            }
+            catch (Exception ex) { _saveError = ex.Message; }
         }
 
         private void DrawRawJson()
@@ -522,7 +700,11 @@ namespace hackebein.vpm.packager.editor
 
         private void Reload()
         {
-            _dirty = false;
+            _ids.Close();
+            _licenses.Close();
+            _dirty = _review = _reviewRelease = false;
+            _depWarningsDirty = true;
+            _saveError = null;
             _loadError = null;
             _model = null;
             _rawJson = null;
@@ -536,90 +718,33 @@ namespace hackebein.vpm.packager.editor
             if (!VpmJsonIO.TryReadJsonObjectAtAssetPath(_assetPath, out var root, out var error))
             {
                 _loadError = error;
+                _showRawJson = true;
                 return;
             }
 
             _model = VpmPackageManifestModel.FromRawRoot(root);
+            _savedVersion = _model.version;
             _vpmDeps = ToList(_model.vpmDependencies);
             _legacyFolders = ToList(_model.legacyFolders);
             _legacyFiles = ToList(_model.legacyFiles);
             _legacyPackages = _model.legacyPackages != null ? _model.legacyPackages.ToList() : new List<string>();
         }
 
-        private void Apply()
+        private bool Apply()
         {
-            if (HasEmbeddedFolderNameMismatch())
-            {
-                _loadError = GetEmbeddedFolderNameMismatchMessage();
-                return;
-            }
-
+            _saveError = InvalidEntry();
+            if (_saveError != null || !CanWriteToAssetPath(_assetPath, out _saveError)) return false;
             _model.vpmDependencies = FromList(_vpmDeps);
             _model.legacyFolders = FromList(_legacyFolders);
             _model.legacyFiles = FromList(_legacyFiles);
-            _model.legacyPackages = _legacyPackages != null ? _legacyPackages.ToList() : new List<string>();
-
+            _model.legacyPackages = _legacyPackages.ToList();
+            _saveError = _model.ValidateForVpm().FirstOrDefault(i =>
+                i.severity == VpmPackageManifestModel.ValidationIssue.Severity.Error).message;
+            if (_saveError != null) return false;
             var root = _model.ToRawRootPreservingUnknown();
-            if (!VpmJsonIO.TryWriteJsonObjectToAssetPath(_assetPath, root, out var error))
-            {
-                _loadError = error;
-                return;
-            }
-
-            _dirty = false;
-            _rawJson = null;
+            if (!VpmJsonIO.TryWriteJsonObjectToAssetPath(_assetPath, root, out _saveError)) return false;
             Reload();
-        }
-
-        private void ExportZip()
-        {
-            if (_dirty)
-            {
-                var choice = EditorUtility.DisplayDialogComplex(
-                    "Export VPM Zip",
-                    "You have unapplied changes.\n\nApply changes before exporting?",
-                    "Apply & Export",
-                    "Cancel",
-                    "Export Without Applying"
-                );
-
-                // 0 = ok, 1 = cancel, 2 = alt
-                if (choice == 1) return;
-                if (choice == 0) Apply();
-            }
-
-            var seeds = GetSeedAssetPathsForExport(_assetPath);
-            VpmZipExportWindow.Open(_assetPath, seeds);
-        }
-
-        private static List<string> GetSeedAssetPathsForExport(string packageJsonAssetPath)
-        {
-            packageJsonAssetPath = VpmDependencyCollector.NormalizeAssetPath(packageJsonAssetPath);
-
-            var selected = new List<string>();
-            foreach (var guid in Selection.assetGUIDs ?? Array.Empty<string>())
-            {
-                var p = AssetDatabase.GUIDToAssetPath(guid);
-                p = VpmDependencyCollector.NormalizeAssetPath(p);
-                if (string.IsNullOrWhiteSpace(p)) continue;
-                if (string.Equals(p, packageJsonAssetPath, StringComparison.Ordinal)) continue;
-                selected.Add(p);
-            }
-
-            selected = selected.Distinct(StringComparer.Ordinal).ToList();
-            if (selected.Count > 0) return selected;
-
-            var root = GetParentFolderAssetPath(packageJsonAssetPath);
-            if (string.IsNullOrWhiteSpace(root)) return new List<string>();
-            return new List<string> { root };
-        }
-
-        private static string GetParentFolderAssetPath(string assetPath)
-        {
-            assetPath = VpmDependencyCollector.NormalizeAssetPath(assetPath).TrimEnd('/');
-            var i = assetPath.LastIndexOf('/');
-            if (i <= 0) return "";
-            return assetPath.Substring(0, i);
+            return _model != null;
         }
 
         private static List<StringPair> ToList(Dictionary<string, string> dict)
@@ -661,9 +786,9 @@ namespace hackebein.vpm.packager.editor
 
         private void DrawVpmmSettings()
         {
-            EditorGUILayout.LabelField("VPMM", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("VPMM settings", EditorStyles.boldLabel);
 
-            var settings = VpmPackagerProjectSettings.Load();
+            var settings = _settings;
 
             EditorGUI.BeginChangeCheck();
 
@@ -700,7 +825,7 @@ namespace hackebein.vpm.packager.editor
                             if (string.Equals(settings.vpmmApiKey, toRemove, StringComparison.Ordinal))
                                 settings.vpmmApiKey = "";
                             EditorGUI.EndChangeCheck();
-                            VpmPackagerProjectSettings.Save(settings);
+                            SaveSettings();
                             GUIUtility.ExitGUI();
                         }
                     }
@@ -721,67 +846,23 @@ namespace hackebein.vpm.packager.editor
                 {
                     VpmPackagerProjectSettings.AddKeyToHistory(settings, settings.vpmmApiKey);
                     EditorGUI.EndChangeCheck(); // avoid double-save logic below; we'll save explicitly
-                    VpmPackagerProjectSettings.Save(settings);
+                    SaveSettings();
                     GUIUtility.ExitGUI();
                 }
             }
 
-            // Index cache status (uses cached in-memory state; disk is polled at most once per second)
-            if (_indexCacheAvailable)
-                EditorGUILayout.LabelField("Index cache", $"Last updated: {_indexCacheLastUpdatedUtc:u}", EditorStyles.miniLabel);
-            else
-                EditorGUILayout.LabelField("Index cache", VpmmIndexDownloader.IsDownloading ? "Downloading..." : "Not downloaded yet", EditorStyles.miniLabel);
-
-            // Reload button below API key input
-            using (new EditorGUILayout.HorizontalScope())
-            {
-                GUILayout.FlexibleSpace();
-                if (GUILayout.Button("Reload cache", GUILayout.Width(110)))
-                {
-                    VpmmIndexDownloader.DownloadAsync(settings, force: true);
-                    _nextCachePollTime = 0; // poll immediately
-                }
-            }
-
-            if (!string.IsNullOrWhiteSpace(VpmmIndexDownloader.LastError))
-            {
-                EditorGUILayout.HelpBox("VPMM index download error: " + VpmmIndexDownloader.LastError, MessageType.Warning);
-            }
-
-            // Upload toggle at the bottom.
-            settings.vpmmUploadEnabled = EditorGUILayout.ToggleLeft("Upload export to VPMM after zip build", settings.vpmmUploadEnabled);
-
-            if (settings.vpmmUploadEnabled && string.IsNullOrWhiteSpace(settings.vpmmApiKey))
-            {
-                EditorGUILayout.HelpBox("Upload is enabled, but no API key is set.", MessageType.Warning);
-            }
-
-            if (EditorGUI.EndChangeCheck())
-            {
-                // Keep history tidy: if user typed a key that matches a saved one, no need to add.
-                VpmPackagerProjectSettings.Save(settings);
-                _vpmmSettings = settings;
-            }
+            if (EditorGUI.EndChangeCheck()) SaveSettings();
         }
 
-        private void ForceRefreshIndexCache()
+        private void SaveSettings()
         {
-            _indexCacheFileWriteTimeUtc = VpmmIndexCache.CacheWriteTimeUtcOrMin();
-            _indexCacheAvailable = VpmmIndexCache.TryLoad(out _indexCache);
-            _indexCacheLastUpdatedUtc = _indexCacheAvailable ? _indexCache.lastUpdatedUtc : DateTime.MinValue;
-            _depWarningsDirty = true;
-            _versionInfoDirty = true;
-        }
-
-        private void PollIndexCacheThrottled()
-        {
-            // Disk poll no more than once per second.
-            if (EditorApplication.timeSinceStartup < _nextCachePollTime) return;
-            _nextCachePollTime = EditorApplication.timeSinceStartup + 1.0;
-
-            var writeTime = VpmmIndexCache.CacheWriteTimeUtcOrMin();
-            if (writeTime != _indexCacheFileWriteTimeUtc)
-                ForceRefreshIndexCache();
+            // Export selection changes may have been saved since the settings panel opened.
+            var project = VpmPackagerProjectSettings.Load();
+            project.vpmmApiKey = _settings.vpmmApiKey;
+            project.vpmmKeyHistory = _settings.vpmmKeyHistory;
+            VpmPackagerProjectSettings.Save(project, refreshAssets: false);
+            _settings = project;
+            VpmmIndexDownloader.SettingsChanged(project);
         }
 
         private static bool CanWriteToAssetPath(string assetPath, out string reason)

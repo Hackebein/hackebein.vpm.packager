@@ -52,7 +52,7 @@ jobs:
 
       - name: Track package meta files
         shell: bash
-        run: find . -name \*.meta > metaList
+        run: find . -path './QA~' -prune -o -name '*.meta' ! -path './QA~.meta' -print > metaList
 
       - name: Create UnityPackage
         uses: pCYSl5EDgo/create-unitypackage@b5c57408698b1fab8b3a84d4b67f767b8b7c0be9
@@ -65,7 +65,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          find . -name \*.meta | sed 'p;s/\.meta$//' > fileList
+          sed 'p;s/\.meta$//' metaList > fileList
           zip -r "./${{ steps.name.outputs.value }}-${{ steps.tag.outputs.version }}.zip" . -i @fileList
 
       - name: Make Release
